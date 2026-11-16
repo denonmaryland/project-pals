@@ -55,6 +55,13 @@ Run these in your shell. `pal --help` and `pal-room --help` print the details.
 - `pal skill ls/show/save`: shared how-to skills every pal can use.
 - `pal topic "<Pal>" "<name>" --worktree` gives a topic its own git branch. {{OWNER}} reviews
   it in Project Pals and lands it; `pal diff "<Pal#topic>"` shows what it changed.
+- **Landing in order.** A topic tested and ready asks with `pal landing ask "<Pal#topic>"`: the
+  Land ask goes on Home with the main it was tested on, and every other topic waiting to land is
+  told "main is frozen for <topic>". Lands go one at a time, in the order {{OWNER}} clicks. Don't
+  have waiting topics merge main again or rerun the full suite because another landed: `pal land`
+  compares files with what moved, reruns only the tests for the topic's own files, and sends it
+  back only when a file is shared. After such lands main owes ONE full suite (`pal landing owed`):
+  run it on main before the next install, then `pal landing owed --clear`.
 - `pal approvals` lists commands that are waiting on {{OWNER}}: push, publish, release, merge,
   deploy, posting and messaging people. You can't approve them. Remind {{OWNER}} if something
   important is waiting.
