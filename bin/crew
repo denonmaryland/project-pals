@@ -95,9 +95,15 @@ Work
   pal routine ls | log [-n 20] | run ID | pause ID | resume ID | rm ID
   pal routine edit ID [--name N] [--when "…"] [--prompt "…"] [--topic C]
   pal diff <Pal#topic> [--stat|--json] what a worktree topic changed
-  pal land <Pal#topic> [--check "cmd"] [--onto branch]
+  pal land <Pal#topic> [--check "cmd"] [--onto branch] [--tested-on <main commit>]
                                      merge a worktree topic's branch into its project's main branch (or the
-                                     base named when it was made; --onto: another, on purpose; needs the owner)
+                                     base named when it was made; --onto: another, on purpose; needs the owner).
+                                     Main moved since the tested one (--tested-on, else its Land ask's record):
+                                     no shared files → lands after rerunning only the tests for its files
+  pal landing ask <Pal#topic> [--note "what ran"] | ls | owed [--clear]
+                                     the Land ask on Home with the main it was tested on; main is frozen
+                                     for it (the other waiting topics are told), lands go in click order;
+                                     owed: the one full suite main needs before the next install
 
 Mission, brain and agent files (a pal proposes a change; DeNon accepts it in the proposal dialog)
   pal mission [Pal] [--json]        a pal's mission: what it's for, goals, focus, done when
@@ -223,6 +229,7 @@ import crewupdate
 import crewdesk
 import crewhome
 import crewfactories
+import crewland
 
 
 def opts(rest, flags, bools=()):
@@ -890,19 +897,21 @@ def base_checkout(repo, base):
     return None
 
 
-def cmd_land(spaces, spec, check=None, at=None, onto=None):
+def cmd_land(spaces, spec, check=None, at=None, onto=None, tested_on=None):
     space, tab = find(spec, spaces)
     # A commit id (SHA-1 or SHA-256, abbreviated or full), checked before any approval is asked for
     # or used (T212 round 2: a 64-hex tip failed a 7..40 check after the approval was spent).
     if at and not re.fullmatch(r"[0-9a-f]{7,64}", at):
         die(f"--at takes a commit id (hexadecimal), not {at!r}; nothing changed")
+    if tested_on and not re.fullmatch(r"[0-9a-f]{7,64}", tested_on):
+        die(f"--tested-on takes a commit id (hexadecimal), not {tested_on!r}; nothing changed")
     # A pal asking: the owner approves first (Claude pals are held by the hook; this covers the rest).
     # Anyone else is the owner only with a click in Project Pals (Review's Land): a missing or unknown
     # terminal ID isn't the owner (Grok review H1).
     if ME and is_bot_terminal(ME):
         # The approval is for this exact land: its topic and any --onto / --at / --check (Codex T180:
         # an approved `pal land P#t` went through again with --onto another branch).
-        words = ["land", spec] + [x for k, v in (("--check", check), ("--at", at), ("--onto", onto)) if v for x in (k, v)]
+        words = ["land", spec] + [x for k, v in (("--check", check), ("--at", at), ("--onto", onto), ("--tested-on", tested_on)) if v for x in (k, v)]
         line = "pal " + " ".join(w if re.fullmatch(r"[\w@%+=:,./#-]+", w) else shlex.quote(w) for w in words)
         try:
             tip = git(worktree_of(space, tab)["path"], "rev-parse", "HEAD")
@@ -989,6 +998,42 @@ def cmd_land(spaces, spec, check=None, at=None, onto=None):
             die(f"{wt['branch']} moved while this was landing it; nothing changed. Try again.")
         # Everything on the branch is on the base already: nothing to merge (and no empty merge commit).
         already = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", tip, old], capture_output=True).returncode == 0
+        # T228: the main this was tested on (--tested-on, else its Land ask's record). If main moved
+        # since, no re-merge and full suite: a file in common with what moved means retest for real
+        # (refused); none means land, after rerunning only the tests that cover the branch's files on
+        # the merged tree, and main owes one full suite before the next install.
+        key = f"{space['name']}#{chan(tab)}"
+        tested_on = tested_on or (crewland.pending_for(key, tip) or {}).get("tested_on")
+        moved_by, rerun = 0, []
+        if tested_on and not already:
+            if not git(repo, "rev-parse", "-q", "--verify", f"{tested_on}^{{commit}}", check=False):
+                die(f"{repo} has no commit {tested_on[:12]} (the main this was tested on); nothing changed")
+            try:
+                moved_by, main_files = crewland.moved(repo, tested_on, old)
+            except CrewError as e:
+                die(f"couldn't land {wt['branch']}: {e}. Nothing changed.")
+            if moved_by:
+                mine, _ = crewland.own_files(repo, old, tip)
+                common = sorted(set(mine) & set(main_files))
+                if common:
+                    x = lead(tab)
+                    if x:
+                        try:
+                            enqueue(x["terminal"], f"[pal] {wt['branch']} didn't land: {wt['base']} moved by {moved_by} commit"
+                                    f"{'s' if moved_by != 1 else ''} since you tested it, touching your files too ({', '.join(common[:6])}). "
+                                    f"Merge {wt['base']} again, run the full suite, then ask again: pal landing ask {key}",
+                                    sender="crew", kind="land")
+                        except CrewError:
+                            pass
+                    die(f"{wt['base']} moved by {moved_by} commit{'s' if moved_by != 1 else ''} since {wt['branch']} was tested "
+                        f"({tested_on[:7]}), and they touch its files: {', '.join(common[:10])}. It needs main merged again and the "
+                        f"full suite; the topic was told. Nothing changed.")
+                ok, rerun, out = crewland.try_merged(repo, old, tip, mine)
+                if not ok:
+                    die(f"{wt['base']} moved since {wt['branch']} was tested; on the merge, "
+                        + (f"the tests that cover its files failed ({', '.join(rerun)})" if rerun else out)
+                        + f". Nothing changed.\n{out[-800:] if rerun else ''}")
+                delegation_authority()
         if already:
             pass
         elif where:
@@ -1016,18 +1061,118 @@ def cmd_land(spaces, spec, check=None, at=None, onto=None):
             crewupdate.detach([str(Path.home() / ".local" / "bin" / "pal"), "update", "follow", "--json"], "project-pals-live")
     except Exception:
         pass
+    crewland.drop_pending(key)
     if already:
         print(f"{wt['branch']} is on {wt['base']} already; nothing to land")
         return
+    note = ""
+    if moved_by:
+        new_main = git(repo, "rev-parse", "--verify", f"refs/heads/{wt['base']}")
+        owed = crewland.owe(repo, new_main, tested_on, rerun, key)
+        note = (f"{wt['base']} had moved {moved_by} commit{'s' if moved_by != 1 else ''} since it was tested ({tested_on[:7]}), none touching "
+                f"its files; reran " + (", ".join(rerun) if rerun else "nothing (no test covers its files)")
+                + f". {wt['base']} owes one full suite before the next install ({len(owed['topics'])} land"
+                + ("s" if len(owed["topics"]) != 1 else "") + " since the last one).")
+        try:
+            crewhome.add("note", f"Landed {wt['branch']} ({space['name']} #{chan(tab)}) on a {wt['base']} that had moved", body=note,
+                         by="pal land", status="done")
+        except Exception:
+            pass
     x = lead(tab)
     if x:
         try:
             enqueue(x["terminal"], f"[pal] Your branch {wt['branch']} landed on {wt['base']}.", sender="crew", kind="land")
         except CrewError:
             pass
-    append_jsonl(FEED, {"at": now_ms(), "kind": "landed", "bot": space["name"], "channel": chan(tab), "branch": wt["branch"]})
-    print(f"landed {wt['branch']} on {wt['base']} in {repo}")
+    append_jsonl(FEED, {"at": now_ms(), "kind": "landed", "bot": space["name"], "channel": chan(tab), "branch": wt["branch"],
+                        **({"tested_on": tested_on} if tested_on else {}), **({"moved": moved_by, "rerun": rerun} if moved_by else {})})
+    print(f"landed {wt['branch']} on {wt['base']} in {repo}" + (f"\n{note}" if note else ""))
 
+
+def cmd_landing(spaces, rest):
+    """T228: the landing queue. ask: the Land ask on Home with the main it was tested on; ls: who's
+    waiting; owed: the full suite main owes after targeted-only lands (--clear once it passed)."""
+    sub = rest[0] if rest and not rest[0].startswith("--") else "ls"
+    args = rest[1:] if rest and not rest[0].startswith("--") else rest
+    if sub == "ask" and args:
+        pos, o = opts(args, ("tested-on", "note"))
+        spec = pos[0]
+        if "#" not in spec:
+            die("pal landing ask <Pal#topic> [--tested-on <main commit>] [--note \"what ran\"]")
+        space, tab = find(spec, spaces)
+        wt = worktree_of(space, tab)
+        if git(wt["path"], "status", "--porcelain"):
+            die(f"{space['name']} #{chan(tab)} has uncommitted changes; commit them (and test that) before asking to land")
+        repo, target = wt["repo"], land_target(wt)
+        tip = git(repo, "rev-parse", "--verify", f"refs/heads/{wt['branch']}")
+        tested = o.get("tested-on")
+        if tested and not re.fullmatch(r"[0-9a-f]{7,64}", tested):
+            die(f"--tested-on takes a commit id (hexadecimal), not {tested!r}")
+        tested = git(repo, "rev-parse", "--verify", f"{tested}^{{commit}}") if tested else crewland.tested_main(repo, target, tip)
+        now = git(repo, "rev-parse", "--verify", f"refs/heads/{target}")
+        behind = int(git(repo, "rev-list", "--count", f"{tested}..{now}") or 0)
+        key = f"{space['name']}#{chan(tab)}"
+        others = {k: v for k, v in crewland.load()["pending"].items() if k != key}
+        subject = git(repo, "log", "-1", "--format=%s", tested)
+        body = f"Tested on {target} {tested[:7]} ({subject[:80]})."
+        if behind:
+            body += (f" {target} has moved {behind} commit{'s' if behind != 1 else ''} since. When it lands, pal land compares files: "
+                     f"none in common and only the tests that cover its files rerun; any in common and it's sent back to retest.")
+        if o.get("note"):
+            body += f" {o['note']}"
+        if others:
+            body += f" Also waiting to land: {', '.join(others)} (one at a time, in the order you click)."
+        me, name = whoami(spaces)
+        x = crewhome.add("ask", f"Land {wt['branch']} ({space['name']} #{chan(tab)})?", by=me or name, body=body,
+                         options=["Land", "Hold"], does=[f"pal land {key}", "it keeps waiting"], topic=home_topic(spaces, key))
+        crewland.add_pending(key, {"branch": wt["branch"], "tip": tip, "tested_on": tested, "target": target,
+                                   "repo": str(repo), "ask": x["id"]})
+        # Main is frozen for this land: every other waiting topic hears it, so none re-merges main or
+        # reruns its suite for it (pal land compares files when it lands them).
+        told = []
+        for k in others:
+            try:
+                s2, t2 = find(k, spaces)
+                ld = lead(t2)
+                if ld:
+                    enqueue(ld["terminal"], f"[pal] main is frozen for {key}: its Land ask is on Home. Lands go one at a time, "
+                            f"in the order {OWNER} clicks. Don't merge {target} again or rerun the full suite because of it: when "
+                            f"yours lands, pal land compares files with what moved and reruns only what it must.",
+                            sender="crew", kind="land")
+                    told.append(k)
+            except (CrewError, SystemExit):
+                pass
+        print(crewhome.line(x))
+        print(f"tested on {target} {tested[:7]}" + (f"; {target} is {behind} commit{'s' if behind != 1 else ''} ahead now" if behind else "")
+              + (f"\nmain is frozen for it: told {', '.join(told)}" if told else ""))
+    elif sub in ("ls", "list"):
+        pos, o = opts(args, (), ("json",))
+        d = crewland.load()
+        if o.get("json"):
+            print(json.dumps(d))
+            return
+        for k, v in d["pending"].items():
+            print(f"{k}  {v.get('branch')} at {v.get('tip', '')[:7]}, tested on {v.get('target')} {v.get('tested_on', '')[:7]}  ({v.get('ask')})")
+        for repo, v in d["owed"].items():
+            print(f"owed: a full suite on {repo.replace(str(Path.home()), '~')} {v.get('main', '')[:7]} (after {', '.join(v.get('topics') or [])})")
+        if not d["pending"] and not d["owed"]:
+            print("nothing waiting to land, and no full suite owed")
+    elif sub == "owed":
+        pos, o = opts(args, (), ("clear", "json"))
+        d = crewland.load()["owed"]
+        if o.get("clear"):
+            gone = crewland.clear_owed(pos[0] if pos else None)
+            print(f"cleared: {', '.join(gone)}" if gone else "nothing was owed")
+        elif o.get("json"):
+            print(json.dumps(d))
+        else:
+            for repo, v in d.items():
+                print(f"{repo.replace(str(Path.home()), '~')}: run the full suite on {v.get('main', '')[:7]} before the next install "
+                      f"(lands since: {', '.join(v.get('topics') or [])}; reran only {', '.join(v.get('rerun') or []) or 'nothing'})")
+            if not d:
+                print("no full suite owed")
+    else:
+        die("pal landing ask <Pal#topic> [--tested-on <commit>] [--note \"…\"] | ls | owed [--clear [repo]]")
 
 # ── sleeping and waking (in place: the topic's tab and shell stay; bin/crewsleep.py has the safety) ──
 
@@ -3904,8 +4049,10 @@ def main(argv):
         pos, o = opts(rest, (), ("stat", "json"))
         cmd_diff(spaces, pos[0], "json" if o.get("json") else "stat" if o.get("stat") else "full")
     elif cmd == "land" and rest:
-        pos, o = opts(rest, ("check", "at", "onto"))
-        cmd_land(spaces, pos[0], o.get("check"), o.get("at"), o.get("onto"))
+        pos, o = opts(rest, ("check", "at", "onto", "tested-on"))
+        cmd_land(spaces, pos[0], o.get("check"), o.get("at"), o.get("onto"), o.get("tested-on"))
+    elif cmd == "landing":
+        cmd_landing(spaces, rest)
     else:
         die(__doc__)
 
