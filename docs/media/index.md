@@ -1,4 +1,22 @@
-# Project Pals 0.3.0: screenshots and clips
+# Project Pals: screenshots and clips
+
+## 0.5.0 gallery (2026-11-17)
+
+Five `herdr-app shot` frames of 0.5.0 in a demo Herdr window: its own herdr-core and app home,
+2304x1440 at zoom 1.5 (2880x1800 frames, stored here at 1920x1200), made-up pals (Bean, Mallow,
+Copper, Flick) in throwaway folders, real Claude Code (Haiku) and Codex. Painted out: agent version
+numbers, the account plan, Codex's usage lines and Herdr's own update toast. Every frame was
+text-checked. `preview.png` (repo root) is the first one at full size.
+
+| File | What it shows |
+|---|---|
+| `gallery-01-at-work.png` | Mallow (Claude Code) adds two functions and their tests in #streaks; the sidebar shows the crew. |
+| `gallery-02-crew.png` | Three pals working and Copper waiting on a permission, the header's Your call pill, a toast. |
+| `gallery-03-handoff.png` | Mallow's #streaks after `pal handoff --to codex`: Codex read the brief and carries on. |
+| `gallery-04-your-call.png` | The Your call dialog: Copper asks to run `./check.sh`. |
+| `gallery-05-command-bar.png` | The command bar over a pal: the pal's and project's actions. |
+
+## 0.3.0 (2026-11-08)
 
 Two sets, both shot on 2026-11-08 in a second Herdr window with its own app home.
 
@@ -51,6 +69,7 @@ H.264 MP4 plus a GIF for the README (palette).
 | `switch-channels.mp4` / `.gif` | Clicking through Juniper's topics (#api-tests, #perf, #docs, #checkout): the list highlight moves and the terminal follows. | 9 s |
 | `open-profile.mp4` / `.gif` | Live: from the working #docs-check session, opening the profile panel on Vault › Home in Side, then Full, then Mission and Journal from the file tree (journal entries blurred). 14 fps; the GIF is 7 fps, 860 wide. | 11 s |
 | `task-with-image.mp4` / `.gif` | Writing "Tidy the README screenshots" in Tasks, attaching a screenshot, pressing Enter: "Task added for Juniper". | 11 s |
+| `promo.mp4` | The 0.4.3 promo film (2026-11-16), 720p of the 1080p master: a demo crew (Bean, Mallow, Copper, Flick) with real Claude Code and Codex sessions in throwaway folders, ending on a Claude Code → Codex handoff. The repo's `preview.png` is its handoff still. Every frame of the master was text-checked; version numbers, usage warnings and a session id are painted out. | 45 s |
 
 The drag-into-a-group clip from the shot list wasn't taken: dragging needs the real mouse, and the
 demo was driven by commands only. `switch-channels` is in its place.

@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 
@@ -25,7 +26,8 @@ POLICY = DATA / "crew-policy.json"
 # 16: live-branch (T90) and base-branch (T136).
 # 17: tap-write (T147). 16 was the live channel's (crew/live-updates).
 # 18: nested-cwd (T205/T210): the flattened parser cannot vouch for nested execution cwd.
-DEFAULTS_VERSION = 18
+# 19: phone-alert credentials (T178), kept outside the Herdr data folder.
+DEFAULTS_VERSION = 19
 RETIRED_RULES = {"helper-write"}   # built-in once (7692987), replaced by helper-key: dropped, not kept as "a rule people added"
 DEFAULT = {
     "guarded": [
@@ -89,6 +91,8 @@ DEFAULT = {
         # refuses a key from inside a Herdr terminal as well; this holds the attempt and tells the owner.
         {"name": "helper-key", "why": "reaches for a trusted helper's key or name (those are the owner's assistants', not a pal's)",
          "check": "helper-keys", "pattern": r"$^"},
+        {"name": "notify-key", "why": "reaches for phone-alert credentials or their private delivery controls (the owner's only)",
+         "check": "notify-keys", "pattern": r"$^"},
         # Relayed taps (T147, data/crew-taps): tickets, holds and the one-time tokens a hold runs with.
         # A file written there by hand would be a tap nobody made, or one let through early: like a
         # click token (owner-click). Pals read holds with `pal taps`.
@@ -774,6 +778,221 @@ def touches_helpers(cmd):
     if "PAL_HELPER" in cmd and HELPER_ENV_CODE.search(cmd) and (INTERP_ANY.search(cmd) or HEREDOC.search(cmd)):
         return True
     return _writes_into(cmd, HELPER_DATA, HELPERS_PLACE)
+
+
+NOTIFY_PRIVATE = re.compile(r"(?:^|[^\w-])project-pals/notify(?![\w-])")
+NOTIFY_SECRET_CALL = re.compile(r"\bcrewnotify\.(?:_unseal|_credentials|_post|_transport_main|configure|enable|disable|set_privacy|send_test)\b"
+                                r"|\bsystemd-creds\b[^\n]*\bpal-notify\b|\bpal-notify\b[^\n]*\bsystemd-creds\b")
+
+
+def notify_credential_path(path, cwd=None, recursive=False):
+    """Match the credential file or an ancestor scanned recursively, without opening it."""
+    if not isinstance(path, str) or not path:
+        return False
+    p = os.path.expanduser(path.strip("'\""))
+    p = p.replace("${HOME}", os.path.expanduser("~")).replace("$HOME", os.path.expanduser("~"))
+    if not os.path.isabs(p):
+        p = os.path.join(cwd or os.getcwd(), p)
+    wildcard = re.search(r"[*?\[]", p)
+    if wildcard:
+        import fnmatch
+        if ".." in p[wildcard.start():].split(os.sep):
+            return True  # A wildcard may expand to a symlink before '..'.
+        prefix = os.path.dirname(p[:wildcard.start()])
+        p = os.path.normpath(os.path.realpath(prefix) + p[len(prefix):])
+        target = os.path.realpath(os.path.expanduser("~/.config/project-pals/notify/credentials.json"))
+        def matches_components(value):
+            parts, pattern = value.split(os.sep), p.split(os.sep)
+            return len(parts) == len(pattern) and all(fnmatch.fnmatchcase(part, pat) for part, pat in zip(parts, pattern))
+        if matches_components(target):
+            return True
+        parent = os.path.dirname(target)
+        while recursive and parent != os.path.dirname(parent):
+            if matches_components(parent):
+                return True
+            parent = os.path.dirname(parent)
+        return False
+    p = os.path.realpath(p)
+    target = os.path.realpath(os.path.expanduser("~/.config/project-pals/notify/credentials.json"))
+    return p == target or (recursive and target.startswith(p.rstrip(os.sep) + os.sep))
+
+
+def notify_credential_command(cmd, cwd=None, _depth=0):
+    """Refuse ordinary credential access even when the optional approval gate is off.
+
+    This is a mistake guard for hook-enabled pals, not same-user process isolation.
+    """
+    if re.search(r"\bsystemd-creds\b[^\n]*\bpal-notify\b|\bpal-notify\b[^\n]*\bsystemd-creds\b", cmd):
+        return True
+    if re.search(r"\bcrewnotify\.(?:_unseal|_credentials|_post|_transport_main)\b", cmd) and INTERP_ANY.search(cmd):
+        return True
+    if INTERP_ANY.search(cmd) and re.search(r"\bfrom\s+crewnotify\s+import\s+[^\n]*(?:_unseal|_credentials|_post|_transport_main)", cmd):
+        return True
+    current = cwd or os.getcwd()
+    if _depth > 3:
+        return False
+    for seg in commands(cmd):
+        words = normal_words(seg)
+        if not words:
+            continue
+        name = words[0]
+        args = [w for w in words[1:] if not w.startswith("-")]
+        search = name in {"grep", "rg", "ag", "jq"}
+        # Content patterns and print-only commands may mention the name without reading it.
+        operands = args[1:] if search else args
+        if not search:
+            operands += [w.split("=", 1)[1] for w in words[1:] if w.startswith("-") and "=" in w]
+        else:
+            for i, word in enumerate(words[1:], 1):
+                if (word in {"-f", "--file"} or re.fullmatch(r"-[a-zA-Z]*f", word)) and i + 1 < len(words):
+                    operands.append(words[i + 1])
+                elif word.startswith("--file="):
+                    operands.append(word[len("--file="):])
+                elif re.match(r"^-[a-zA-Z]*?f.", word):
+                    operands.append(word[word.index("f") + 1:])
+        operands += [word[2:] for word in words[1:] if re.match(r"^-[A-Za-z]@", word)]
+        if name not in {"echo", "printf"}:
+            for arg in operands:
+                candidate = arg.split("=", 1)[-1].lstrip("<@")
+                if notify_credential_path(candidate, current):
+                    return True
+        if re.fullmatch(r"(?:python|pypy)[\d.]*", name) and "-c" in words:
+            import ast
+            try:
+                tree = ast.parse(words[words.index("-c") + 1])
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    func = node.func
+                    called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+                    if called in {"open", "Path", "read_text", "read_bytes"} and any(
+                            isinstance(value, ast.Constant) and isinstance(value.value, str)
+                            and notify_credential_path(value.value, current)
+                            for value in ast.walk(node)):
+                        return True
+            except (SyntaxError, IndexError):
+                pass
+        if name == "cd" and args:
+            if notify_credential_path(args[0], current):
+                return True
+            current = os.path.realpath(os.path.join(current, os.path.expanduser(args[0])))
+            continue
+        if search:
+            args = args[1:]  # The first positional argument is a pattern, not a path.
+        recursive = name in {"find", "rg", "ag", "tar"} or (name in {"grep", "cp", "rsync", "zip"} and any(
+            w in {"--recursive", "--archive"} or (w.startswith("-") and not w.startswith("--") and any(c in w[1:] for c in "rRa")) for w in words[1:]))
+        if recursive and any(notify_credential_path(arg.split("=", 1)[-1], current, recursive=True) for arg in args):
+            return True
+        # Literal paths inside interpreter expressions (e.g. node -e / perl -e).
+        if name in {"node", "nodejs", "perl"} and any(x in words for x in ("-e", "--eval")):
+            for arg in args:
+                for literal in re.findall(r"['\"]([^'\"\n]+)['\"]", arg):
+                    if notify_credential_path(literal, current):
+                        return True
+        # Inspect small, regular executable scripts, never the credential itself. This catches
+        # straightforward paths in script files without claiming to interpret arbitrary code.
+        import shlex
+        try:
+            raw_head = shlex.split(seg)[0]
+        except (ValueError, IndexError):
+            raw_head = words[0]
+        scripts = ([raw_head] if name.endswith((".sh", ".py", ".js", ".pl")) and os.path.basename(raw_head) == name else [])
+        if name in {"sh", "bash", "python", "python3", "node", "nodejs", "perl"}:
+            scripts += [arg for arg in args if arg.endswith((".sh", ".py", ".js", ".pl"))]
+        for script in scripts:
+            filename = os.path.abspath(os.path.join(current, os.path.expanduser(script)))
+            if notify_credential_path(filename, current):
+                return True
+            try:
+                import stat
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                        continue
+                    source = os.read(fd, 65537).decode("utf-8")
+                finally:
+                    os.close(fd)
+            except (OSError, UnicodeError):
+                continue
+            if filename.endswith(".sh") and notify_credential_command(source, current, _depth + 1):
+                return True
+            for line in source.splitlines():
+                if re.search(r"\b(?:open|readFile|readFileSync|read_text|read_bytes)\s*\(", line):
+                    for literal in re.findall(r"['\"]([^'\"\n]+)['\"]", line):
+                        if notify_credential_path(literal, current):
+                            return True
+    return False
+
+
+def touches_notify(cmd):
+    """Protect ordinary credential reads/calls, without claiming same-user OS isolation."""
+    edited = _edited(cmd)
+    if edited is not None:
+        return in_helper_keys(edited) or bool(NOTIFY_PRIVATE.search(edited))
+    if NOTIFY_PRIVATE.search(cmd) or NOTIFY_SECRET_CALL.search(cmd):
+        return True
+    # Importing the private delivery module is another ordinary way to unseal it.
+    # Restrict this to executable interpreter input, not a grep pattern in source.
+    for seg in commands(cmd):
+        words = normal_words(seg)
+        if words and re.fullmatch(r"(?:python|pypy)[\d.]*", words[0]) and "-c" in words:
+            import ast
+            try:
+                code = ast.parse(words[words.index("-c") + 1])
+                if any((isinstance(n, ast.ImportFrom) and n.module == "crewnotify") or
+                       (isinstance(n, ast.Import) and any(a.name == "crewnotify" for a in n.names))
+                       for n in ast.walk(code)):
+                    return True
+            except (SyntaxError, IndexError):
+                pass
+        if not words or words[0] not in {"cat", "head", "tail", "less", "more", "cp", "mv", "base64", "xxd", "tar", "cd"}:
+            continue
+        if any(private_file_path(w, HOOK_CWD) for w in words[1:] if not w.startswith("-")):
+            return True
+    return False
+
+
+def private_file_path(path, cwd=None, recursive=False):
+    """Private-store path, including relative paths, symlinks and search ancestors.
+
+    Inspect names/metadata only. Never open a credential, and never treat a Grep
+    content pattern as a path. A wildcard is conservatively checked at its fixed
+    directory prefix; this also works before the credential files exist.
+    """
+    if not isinstance(path, str) or not path:
+        return False
+    p = os.path.expanduser(path.strip("'\""))
+    p = p.replace("${HOME}", os.path.expanduser("~")).replace("$HOME", os.path.expanduser("~"))
+    if not os.path.isabs(p):
+        p = os.path.join(cwd or os.getcwd(), p)
+    wildcard = re.search(r"[*?\[]", p)
+    if wildcard:
+        p = os.path.dirname(p[:wildcard.start()])
+        recursive = True
+    p = os.path.normpath(p)
+    if in_helper_keys(p) or NOTIFY_PRIVATE.search(p):
+        return True
+    real = os.path.realpath(p)
+    roots = [os.path.expanduser("~/.config/project-pals"), str(DATA / "crew-helper")]
+    for root in roots:
+        for target in (os.path.normpath(root), os.path.realpath(root)):
+            if real == target or real.startswith(target + os.sep):
+                return True
+            if recursive and (target == real or target.startswith(real.rstrip(os.sep) + os.sep)):
+                return True
+    return False
+
+
+def private_file_read(tool, inp, cwd=None):
+    """Check only file-tool scope; a search for a path string in source is free."""
+    if tool == "Read":
+        return private_file_path(inp.get("file_path"), cwd)
+    scope = inp.get("path") or cwd or os.getcwd()
+    if tool == "Glob":
+        pattern = inp.get("pattern") or "*"
+        return private_file_path(pattern, os.path.join(cwd or os.getcwd(), os.path.expanduser(scope)), recursive=True)
+    return private_file_path(scope, cwd, recursive=True)
 
 
 def _shell_texts(cmd, depth=0):
@@ -1491,7 +1710,7 @@ def nested_cwd(cmd, _depth=0, _seen=None):
 CHECKS = {"agent-file-writes": writes_agent_file, "agent-file-interpreter": writes_agent_file_via_interpreter,
           "click-writes": writes_click, "queue-writes": writes_queue,
           "desk-writes": writes_desk, "uninstall-indirect": runs_uninstall, "helper-keys": touches_helpers, "tap-writes": writes_taps,
-          "moves-live-branch": moves_live_branch, "moves-base-branch": moves_base_branch,
+          "notify-keys": touches_notify, "moves-live-branch": moves_live_branch, "moves-base-branch": moves_base_branch,
           "nested-cwd": nested_cwd}
 
 
@@ -1663,16 +1882,103 @@ def expire_stale():
             feed("approval", id=r["id"], bot=r.get("bot"), channel=r.get("channel"), status="expired")
 
 
-def check(terminal, bot, channel, cmd, extra=None, claim=False):
+def home_authorization(terminal, bot, channel, cwd, commands):
+    """Pin the asking topic, execution folder, complete command and land tip at ask time."""
+    entries = []
+    for cmd in commands:
+        if cmd is None:
+            entries.append(None)
+            continue
+        words = handover_words(cmd)
+        if not words:
+            raise CrewError("--approves needs one plain command without shell expansion")
+        rules = all_matches_at(cmd, cwd)
+        if not rules:
+            raise CrewError("--approves needs a command held by the approval gate")
+        if any(r["name"] == "land" for r in rules):
+            # cmd_land reconstructs this spelling in hookless harnesses. Reject variants here,
+            # while the asker can fix them, rather than promising a click that asks again.
+            flags = words[3:]
+            if (len(words) < 3 or words[:2] != ["pal", "land"] or len(flags) % 2
+                    or not words[2] or any(not flags[i + 1] for i in range(0, len(flags), 2))
+                    or any(flags[i] not in ("--check", "--at", "--onto") for i in range(0, len(flags), 2))
+                    or [flags[i] for i in range(0, len(flags), 2)] !=
+                       [f for f in ("--check", "--at", "--onto") if f in flags[::2]]):
+                raise CrewError("--approves land needs canonical pal land syntax")
+            canonical = " ".join(w if re.fullmatch(r"[\w@%+=:,./#-]+", w) else shlex.quote(w) for w in words)
+            if cmd != canonical:
+                raise CrewError("--approves land needs canonical pal land syntax")
+        tip = land_tip(cmd)
+        if any(r["name"] == "land" for r in rules) and not tip:
+            raise CrewError("--approves cannot identify the topic's current commit")
+        entries.append({"command": cmd, "guard_context": command_context(cmd, cwd),
+                        "rule": rules[0]["name"], "why": rules[0].get("why", ""), "land_tip": tip})
+    return {"terminal": terminal, "bot": bot, "channel": channel, "commands": entries}
+
+
+def approve_from_home(auth, entry, home_id):
+    """Issue an approval only in the process that verified the owner's exact app click."""
+    from crewlib import owner_proven, delegation_authority
+    import crewhelpers
+    if not owner_proven() or delegation_authority() or crewhelpers.claimed():
+        raise CrewError("only the owner’s own app click can approve a command")
+    cmd, context = entry["command"], entry["guard_context"]
+    tip = entry.get("land_tip")
+    if not handover_words(cmd) or command_context(cmd, context.get("cwd")) != context:
+        raise CrewError("command context changed since this question was asked")
+    if tip and land_tip(cmd) != tip:
+        raise CrewError("the topic's commit changed since this question was asked")
+    terminal = auth["terminal"]
+    with locked("approvals"):
+        r = {"id": new_id("a-"), "key": key(terminal, cmd + (f"\n@{tip}" if tip else ""), context),
+             "at": now_ms(), "decided": now_ms(), "decided_via": "home", "home_id": home_id,
+             "terminal": terminal, "bot": auth["bot"], "channel": auth["channel"], "command": cmd,
+             "rule": entry["rule"], "why": entry["why"], "status": "approved", "guard_context": context,
+             "home_exact": True, **({"land_tip": tip} if tip else {})}
+        save_json(APPROVALS / f"{r['id']}.json", r)
+    feed("approval", id=r["id"], bot=r["bot"], channel=r["channel"], status="approved")
+    return r
+
+
+def log_action_attempts(terminal, bot, channel, cmd):
+    """Log each recognizable outward action without recording the command or secrets."""
+    for segment in commands(cmd):
+        # commands() emits shell -c/eval contents as well as their outer wrapper.
+        # The inner segments carry the individual attempts; do not count the wrapper again.
+        if len(commands(segment)) > 1:
+            continue
+        words = normal_words(segment)
+        action = None
+        if len(words) >= 2 and words[:2] == ["git", "push"]:
+            action = "push"
+        elif len(words) >= 3 and words[:2] == ["gh", "release"] and words[2] in ("create", "upload", "edit", "delete"):
+            action = "release"
+        elif len(words) >= 2 and words[0] in ("pal", "crew", "botz", "buddy") and words[1] == "land":
+            action = "land"
+        elif words and (words[0] in ("release", "release.sh") or
+                        words[0] in ("bash", "sh", "zsh") and len(words) > 1 and os.path.basename(words[1]) in ("release", "release.sh") or
+                        words[0] == "make" and "release" in words[1:]):
+            action = "release"
+        if action:
+            feed("action-attempt", bot=bot, channel=channel, terminal=terminal, action=action, phase="attempt")
+
+
+def check(terminal, bot, channel, cmd, extra=None, claim=False, cwd=None):
     """None: go ahead. Else the reason it's held. claim: the caller is the program itself (pal land's
     own check), so the approval it uses is spent for good; the hook's use leaves it for the program it
     let through to claim once (recently_used)."""
+    from crewlib import settings
+    if not settings()["approval_gate"]:
+        rule = matches(cmd)
+        if rule:
+            feed("gate-passed", bot=bot, channel=channel, terminal=terminal, rule=rule["name"], phase="attempt")
+        return None
     if bot in policy().get("trusted", []):
         return None
     rule = matches(cmd)
     if not rule:
         return None
-    context = command_context(cmd, HOOK_CWD)
+    context = command_context(cmd, cwd if cwd is not None else HOOK_CWD)
     # A land is approved for the commit its topic is at now (T212): the hook's request names it too,
     # so a commit made after the owner's yes asks again, and the program's hand-over carries it.
     tip = land_tip(cmd)
@@ -1680,7 +1986,15 @@ def check(terminal, bot, channel, cmd, extra=None, claim=False):
     with locked("approvals"):
         expire_stale()
         for r in all_requests():
-            if r.get("key") != k or r.get("guard_context") != context:
+            # A program's own land check adds a display-only commit comment. It may spend the
+            # exact Home command directly when no hook ran, once, at the same pinned commit.
+            direct_land = (claim and r.get("home_exact") and r.get("rule") == "land" and tip
+                           and r.get("land_tip") == tip and cmd == r.get("command") + f"  # at {tip[:12]}")
+            if r.get("home_exact") and (r.get("terminal") != terminal or r.get("bot") != bot
+                                       or r.get("channel") != channel or
+                                       not (r.get("command") == cmd or direct_land)):
+                continue
+            if (r.get("key") != k and not direct_land) or r.get("guard_context") != context:
                 continue
             if r["status"] == "approved" and _delegation_current(r, cmd):
                 r["status"], r["used"] = "used", now_ms()
@@ -1708,6 +2022,10 @@ def owner_step(terminal, bot, channel, cmd, rule, why=None, argv=None):
     just let this terminal's `rule` command through (a pal whose run was approved isn't asked twice).
     Else the request that waits in the Inbox."""
     terminal = terminal or SHELL
+    from crewlib import settings
+    if not settings()["approval_gate"]:
+        feed("gate-passed", bot=bot, channel=channel, terminal=terminal, rule=rule, phase="attempt")
+        return None
     named = next((r for r in policy().get("guarded", []) if r.get("name") == rule), None)
     if not named:
         raise CrewError(f"no guarded rule called {rule}")
@@ -1740,6 +2058,20 @@ def owner_step(terminal, bot, channel, cmd, rule, why=None, argv=None):
     with locked("approvals"):
         expire_stale()
         for r in all_requests():
+            # A Home click may precede the program's own gate on a harness without a hook.
+            # The program supplies argv; compare each argument and the pinned execution context.
+            home_cmd = r.get("command") or ""
+            home_context = r.get("guard_context")
+            home_match = (r.get("home_exact") and r.get("status") == "approved"
+                          and r.get("terminal") == terminal and r.get("bot") == bot
+                          and r.get("channel") == channel and r.get("rule") == rule
+                          and handover_words(home_cmd) == exact and home_context == command_context(home_cmd, os.getcwd())
+                          and rule in (home_context.get("rules") or [])) if isinstance(home_context, dict) else False
+            if home_match:
+                r["status"], r["used"] = "used", now_ms()
+                r["claimed"] = r["used"]
+                save_json(APPROVALS / f"{r['id']}.json", r)
+                return None
             if r.get("key") != k or r.get("guard_context") != context or r.get("argv") != exact:
                 continue
             if r["status"] == "approved" and _delegation_current(r, cmd):

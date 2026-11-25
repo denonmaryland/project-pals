@@ -22,7 +22,7 @@ try {
   // Every builder call returns the element; children, .when and .map callbacks run, so the whole tree
   // is built. Text children are collected (drawn), clicks kept by id.
   mod("gpui-kit", `
-    export const clicks = new Map(), drawn = [], used = new Set();
+    export const clicks = new Map(), drawn = [], used = new Set(), maxh = new Map(), wheel = new Set();
     const el = () => {
       const p = new Proxy(function () {}, {
         get: (t, k) => {
@@ -31,6 +31,8 @@ try {
           if (k === "when") return (c, f) => (c ? f(p) : p);
           if (k === "map") return (f) => f(p);
           if (k === "id") return (id) => { t.__id = id; return p; };
+          if (k === "max_h") return (v) => { if (t.__id) maxh.set(t.__id, v); return p; };
+          if (k === "on_scroll_wheel") return () => { if (t.__id) wheel.add(t.__id); return p; };
           if (k === "on_click" || k === "on_mouse_down") return (...a) => { const f = a.at(-1); if (t.__id && (k === "on_click" || !clicks.has(t.__id))) clicks.set(t.__id, f); return p; };
           if (k === "child") return (c) => { if (typeof c === "string") drawn.push(c); return p; };
           if (k === "tooltip") return (c) => { drawn.push(String(c)); return p; };
@@ -53,6 +55,7 @@ try {
       fx.calls.push([cmd.split("/").pop(), ...args]);
       if (cmd.endsWith("/pal") && args[0] === "diff") return { stdout: JSON.stringify(fx.diff), stderr: "", code: 0 };
       if (cmd.endsWith("/pal") && fx.fail) return { stdout: "", stderr: fx.fail, code: 1 };
+      if (cmd.endsWith("/pal") && args[0] === "notify") return { stdout: JSON.stringify(fx.phone ?? {}), stderr: "", code: 0 };
       if (cmd.endsWith("/pal") && args[0] === "land") return { stdout: "landed crew/x on main in /p", stderr: "", code: 0 };
       return { stdout: cmd.endsWith("/pal") && args.includes("--json") ? "{}" : "", stderr: "", code: 0 };
     };
@@ -63,10 +66,10 @@ try {
     export const knownAgents = async () => [];
     export const hc = exec, readTextFile = async (p) => fx.files[p.replace("/h/.config/herdr-app/", "")] ?? null, writeTextFile = async (p, t) => { fx.written.push([p, t]); };`);
   for (const f of readdirSync(join(root, "lib")).filter((f) => f.endsWith(".js"))) copyFileSync(join(root, "lib", f), join(dir, f));   // every shared file, as install.sh does
-  for (const m of ["crew-live", "crew-status", "crew-about", "crew-review"]) copyFileSync(join(root, "mods", m, "main.js"), join(dir, `${m}.mjs`));
+  for (const m of ["crew-live", "crew-status", "crew-about", "crew-review", "crew-notify"]) copyFileSync(join(root, "mods", m, "main.js"), join(dir, `${m}.mjs`));
   const at = (p) => pathToFileURL(join(dir, p)).href;
   const { fx } = await import(at("node_modules/herdr/index.js"));
-  const { clicks, drawn, used } = await import(at("node_modules/gpui-kit/index.js"));
+  const { clicks, drawn, used, maxh, wheel } = await import(at("node_modules/gpui-kit/index.js"));
   const crew = await import(at("crew.js"));
 
   // ── The helpers ──
@@ -237,6 +240,27 @@ try {
   assert.match(text, /Version 0\.4\.1 · main b6c982c · 53 commits after v0\.4\.1/);
   assert.match(text, /Update channel/);
   assert.match(text, /Stable: GitHub releases\. Live: what you land on main/);
+  // T242: the body scrolls between the fixed header and footer, capped to the window, so every row
+  // is reachable (at 1920x1200 the rows below Trusted helpers were cut off and the wheel did nothing).
+  {
+    const aboutMod = await import(at("crew-about.mjs"));
+    assert.equal(aboutMod.aboutBodyMax(1200), 980);
+    assert.equal(aboutMod.aboutBodyMax(300), 240, "never under 240");
+    assert.equal(aboutMod.aboutBodyMax(undefined), 640, "no height known yet");
+    for (const h of [1200, 700]) {
+      fx.shared["crew.window"] = { h };
+      maxh.clear(); wheel.clear();
+      const all = about.draw();
+      assert.equal(maxh.get("about-body"), aboutMod.aboutBodyMax(h), `${h} px: the body is capped to the window`);
+      assert.ok(wheel.has("about-body"), "the wheel scrolls it");
+      for (const row of ["Trusted helpers", "Pal list style", "Pal look", "Memory"]) assert.ok(all.includes(row), `${row} is drawn (in the scrolled body)`);
+    }
+    delete fx.shared["crew.window"];
+    const src = readFileSync(join(root, "mods/crew-about/main.js"), "utf8");
+    const body = src.indexOf('scrollArea(tk, "about-body"'), hdr = src.lastIndexOf(".child(header)"), foot = src.lastIndexOf(".child(footer)");
+    assert.ok(hdr > 0 && body > hdr && foot > body, "header, then the scrolled body, then the footer: both stay put");
+    assert.ok(/\.child\(settings\)\)\.max_h\(bodyMax\)/.test(src), "the settings are the body's last part");
+  }
   clicks.get("set-channel-live")({}, about.cx);
   await tick();
   const sw = fx.calls.find((c) => c[0] === "pal" && c[1] === "settings");
@@ -292,6 +316,42 @@ try {
   fx.diff = { ...fx.diff, pals: false };
   const other = await open("crew-review.mjs", { overlay: "ov3", space: "s1", tab: "t1" });
   assert.ok(!/Try it live/.test(other.draw()), "another project's branch has no Try it live");
+
+  // Phone alerts: credentials never appear; test/detail both need the owner's explicit click.
+  fx.phone = { configured: false, enabled: false, privacy: "minimal", protocol_ready: true };
+  fx.fail = null;
+  const phone = await open("crew-notify.mjs", { overlay: "phone" });
+  assert.match(phone.draw(), /pal notify setup/);
+  fx.calls.length = 0;
+  clicks.get("notify-test")?.({}, phone.cx);
+  assert.equal(phone.v.confirm, null, "disabled test cannot open a send confirmation");
+  assert.equal(palCalls().length, 0, "no send without a configured receiver");
+  fx.phone = { ...fx.phone, configured: true, sealed: true };
+  await phone.again();
+  assert.match(phone.draw(), /kind and id only/);
+  fx.calls.length = 0; fx.written.length = 0;
+  clicks.get("notify-test")({}, phone.cx);
+  assert.equal(palCalls().length, 0, "first test click only shows the explicit send confirmation");
+  assert.match(phone.draw(), /even while ordinary alerts are off/);
+  clicks.get("notify-test-confirm")({}, phone.cx);
+  await tick();
+  assert.ok(token(["notify", "test", "--json"]), "the synthetic send is owner-gated");
+  phone.draw(); fx.calls.length = 0; fx.written.length = 0;
+  clicks.get("notify-privacy")({}, phone.cx);
+  assert.equal(palCalls().length, 0, "detail requires consent before sending titles off-machine");
+  assert.match(phone.draw(), /off this machine/);
+  clicks.get("notify-detail-confirm")({}, phone.cx);
+  await tick();
+  assert.ok(token(["notify", "privacy", "detail", "--json"]));
+  fx.phone = { ...fx.phone, enabled: true, configured: false, protocol_ready: false };
+  await phone.again(); phone.draw();
+  assert.ok(clicks.has("notify-toggle"), "disable stays available if credentials go missing");
+  fx.fail = "SECRET_CANARY https://private.invalid/key"; fx.toasts.length = 0;
+  clicks.get("notify-toggle")({}, phone.cx);
+  await tick();
+  assert.ok(!JSON.stringify(fx.toasts).includes("SECRET_CANARY"), "raw command errors never reach a toast");
+  assert.ok(!phone.draw().includes("SECRET_CANARY"));
+  fx.fail = null;
 
   // The fake elements accept any method, so a misspelt one would pass here and throw in the app:
   // where this machine has Herdr's own type file, every method these mods called must be in it.
