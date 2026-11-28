@@ -566,8 +566,58 @@ def term_info(address):
         return {}
 
 
+# The real /proc. A test's fake one (CREW_PROC, proc_dir) is any other folder; a test plays a Mac by
+# pointing this at a folder that doesn't exist.
+PROC = Path("/proc")
+
+
 def _proc_root(proc_dir=None):
-    return Path(proc_dir or os.environ.get("CREW_PROC") or "/proc")
+    return Path(proc_dir or os.environ.get("CREW_PROC") or PROC)
+
+
+def no_proc(proc):
+    """proc is the real /proc and this machine has none (macOS): ps, pgrep and hc stand in for it."""
+    return proc == PROC and not proc.exists()
+
+
+def _ps(pid, field):
+    """One ps column of pid ('ppid', 'args'), or '' when it's gone or ps fails. -ww: never cut short."""
+    if not pid:
+        return ""
+    try:
+        r = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", f"{field}="], capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def ps_ppid(pid):
+    v = _ps(pid, "ppid")
+    return int(v) if v.isdigit() else None
+
+
+def ps_args(pid):
+    return _ps(pid, "args")
+
+
+def hc_shell(pid, address, up=0):
+    """No /proc (macOS): another process's environment can't be read there (ps eww and sysctl don't
+    show it), so pid is proven to be that terminal's shell another way. Both must hold: hc get
+    <address> on this machine names it as the terminal's pid, and its parent is herdr-core. up: also
+    pass when that shell is one of pid's first `up` parents (an agent running under it). Any hc or ps
+    that fails or times out is a no (issue #6, omer-ayhan's fallback)."""
+    info = term_info(address)
+    shell = info.get("pid") if isinstance(info, dict) else None
+    if type(shell) is not int or shell <= 1:
+        return False
+    p = pid if type(pid) is int else None
+    for _ in range(up + 1):
+        if not p or p <= 1:
+            return False
+        if p == shell:
+            return proc_comm(ps_ppid(p)) == "herdr-core"
+        p = ps_ppid(p)
+    return False
 
 
 def proc_comm(pid, proc_dir=None):
@@ -580,7 +630,7 @@ def proc_comm(pid, proc_dir=None):
             return (proc / str(pid) / "comm").read_text().strip()
         except OSError:
             return ""
-    if proc != Path("/proc"):
+    if proc != PROC:
         return ""
     try:
         r = subprocess.run(["ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=5)
@@ -607,9 +657,9 @@ def child_pids(pid, proc_dir=None):
                     with contextlib.suppress(OSError):
                         out.extend(int(x) for x in f.read_text().split() if x.isdigit())
                 return out
-        if proc != Path("/proc"):
+        if proc != PROC:
             return []
-    elif proc != Path("/proc"):
+    elif proc != PROC:
         return []
     try:
         r = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=5)
@@ -630,7 +680,7 @@ def clear_osc_status(pid, proc_dir=None):
     proc = _proc_root(proc_dir)
     fd1 = proc / str(pid) / "fd" / "1"
     try:
-        if proc == Path("/proc") and not os.readlink(fd1).startswith("/dev/pts/"):
+        if proc == PROC and not os.readlink(fd1).startswith("/dev/pts/"):
             return False
         fd = os.open(fd1, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
         try:
@@ -663,7 +713,7 @@ def settle_terminal(pid, proc_dir=None):
     proc = _proc_root(proc_dir)
     fd1 = proc / str(pid) / "fd" / "1"
     try:
-        if proc == Path("/proc") and not os.readlink(fd1).startswith("/dev/pts/"):
+        if proc == PROC and not os.readlink(fd1).startswith("/dev/pts/"):
             return False
         fd = os.open(fd1, os.O_WRONLY | os.O_APPEND | os.O_NOCTTY | os.O_NONBLOCK)
         try:
@@ -679,8 +729,10 @@ def owns_terminal(pid, address, proc_dir=None):
     """pid is this machine's shell for that terminal. A remote pal's pid names some other process
     here, and nothing may be killed or written to on its account."""
     proc = _proc_root(proc_dir)
-    if proc != Path("/proc"):
+    if proc != PROC:
         return True   # a test's fake /proc
+    if no_proc(proc):
+        return hc_shell(pid, address)
     try:
         env = (proc / str(pid) / "environ").read_bytes().split(b"\0")
     except OSError:

@@ -479,6 +479,141 @@ class CrewdAsleep(unittest.TestCase):
         crewsleep.unmark("tHere")
 
 
+# ── no /proc (macOS, issue #6): hc and ps say whose shell a pid is ──────────────────────────────
+
+def mac_shims(root: Path, procs, terminals, hc_exit=0):
+    """Fake hc (get <address> → terminals[address]), ps (-p N -o ppid= / comm= / args=, comm as a full
+    path like macOS's) and pgrep (-P N) reading procs {pid: (ppid, comm path, args)}. Every call is
+    logged to calls.log."""
+    shims = root / "shims"
+    shims.mkdir(exist_ok=True)
+    (root / "procs.json").write_text(json.dumps({str(k): v for k, v in procs.items()}))
+    (root / "terms.json").write_text(json.dumps(terminals))
+    head = ("#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"procs = json.loads(open({str(root / 'procs.json')!r}).read())\n"
+            f"open({str(root / 'calls.log')!r}, 'a').write(os.path.basename(sys.argv[0]) + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
+            "a = sys.argv[1:]\n")
+    (shims / "hc").write_text(head + (
+        f"if {hc_exit}: sys.exit({hc_exit})\n"
+        f"terms = json.loads(open({str(root / 'terms.json')!r}).read())\n"
+        "if a[:1] != ['get'] or a[1] not in terms: sys.exit(1)\n"
+        "print(json.dumps(terms[a[1]]))\n"))
+    (shims / "ps").write_text(head + (
+        "pid, field = a[a.index('-p') + 1], a[a.index('-o') + 1].rstrip('=')\n"
+        "if pid not in procs: sys.exit(1)\n"
+        "ppid, comm, args = procs[pid]\n"
+        "print({'ppid': f'{ppid:>5}', 'comm': comm, 'args': args}[field])\n"))
+    (shims / "pgrep").write_text(head + (
+        "kids = [p for p, v in procs.items() if str(v[0]) == a[a.index('-P') + 1]]\n"
+        "print('\\n'.join(kids)) if kids else sys.exit(1)\n"))
+    for n in ("hc", "ps", "pgrep"):
+        (shims / n).chmod(0o755)
+    return shims
+
+
+CORE = "/Applications/Herdr.app/Contents/MacOS/herdr-core"
+
+
+class NoProc(unittest.TestCase):
+    """A Mac: no /proc (crewlib.PROC points at a folder that doesn't exist), fake hc / ps / pgrep."""
+    def setUp(self):
+        self.root = Path(pals_tmp.mkdtemp(prefix="pals-noproc-"))
+        self.procs = {400: (1, CORE, CORE), 500: (400, "/bin/zsh", "-zsh"), 501: (400, "/bin/zsh", "-zsh"),
+                      600: (500, "/usr/local/bin/claude", "claude"), 700: (600, "/bin/sh", "sh -c make")}
+        self.terms = {"t1": {"state": "live", "pid": 500}, "t2": {"state": "live", "pid": 501}}
+        env = {k: v for k, v in os.environ.items() if k != "CREW_PROC"}
+        p = mock.patch.dict(os.environ, env, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(crewlib, "PROC", self.root / "no-proc")
+        p.start()
+        self.addCleanup(p.stop)
+        self.shims()
+
+    def shims(self, hc_exit=0):
+        shims = mac_shims(self.root, self.procs, self.terms, hc_exit)
+        os.environ["PATH"] = f"{shims}:{os.environ.get('PATH', '/usr/bin:/bin')}"
+
+    def test_the_terminals_shell_under_herdr_core_is_owned(self):
+        self.assertTrue(crewlib.no_proc(crewlib._proc_root()))
+        self.assertTrue(crewlib.owns_terminal(500, "t1"))
+        self.assertTrue(crewsleep.names_terminal(500, "t1"))
+
+    def test_another_pid_is_not(self):
+        self.assertFalse(crewlib.owns_terminal(501, "t1"))   # t2's shell, under herdr-core too
+        self.assertFalse(crewlib.owns_terminal(600, "t1"))   # under t1's shell, but not the shell
+        self.assertFalse(crewlib.owns_terminal(500, "t9"))   # a terminal hc doesn't know
+        self.assertFalse(crewsleep.names_terminal(501, "t1"))
+
+    def test_a_parent_other_than_herdr_core_is_not(self):
+        self.procs[400] = (1, "/usr/sbin/sshd", "sshd")
+        self.shims()
+        self.assertFalse(crewlib.owns_terminal(500, "t1"))
+        self.assertFalse(crewsleep.names_terminal(600, "t1"))
+
+    def test_a_failing_hc_or_ps_is_a_no(self):
+        self.shims(hc_exit=1)
+        self.assertFalse(crewlib.owns_terminal(500, "t1"))
+        self.assertFalse(crewsleep.names_terminal(600, "t1"))
+        self.shims()
+        (self.root / "shims" / "ps").write_text("#!/bin/sh\nexit 1\n")
+        self.assertFalse(crewlib.owns_terminal(500, "t1"))
+        self.terms["t1"] = {"state": "live", "pid": "500"}   # not a number: no
+        self.shims()
+        self.assertFalse(crewlib.owns_terminal(500, "t1"))
+
+    def test_names_terminal_walks_up_to_the_shell(self):
+        self.assertTrue(crewsleep.names_terminal(600, "t1"))   # the agent
+        self.assertTrue(crewsleep.names_terminal(700, "t1"))   # the agent's own child
+        self.assertFalse(crewsleep.names_terminal(700, "t2"))
+        chain = {800 + i: (800 + i - 1 if i else 600, "/bin/sh", "sh") for i in range(crewsleep.UP)}
+        self.procs.update(chain)
+        self.shims()
+        self.assertTrue(crewsleep.names_terminal(800 + crewsleep.UP - 2, "t1"))    # the shell UP parents up
+        self.assertFalse(crewsleep.names_terminal(800 + crewsleep.UP - 1, "t1"))   # one more: too far
+
+    def test_wake_and_sleep_find_the_shell(self):
+        info = {"state": "live", "pid": 501, "status": {"state": "idle"}}
+        self.assertEqual(crewsleep.check_wake({"machine": None}, "t2", info), 501)
+        info = {"state": "live", "pid": 500, "status": {"state": "idle"}}
+        self.procs.pop(700)
+        self.shims()
+        self.assertEqual(crewsleep.check_sleep({"machine": None}, "t1", "t9", info, IDLE), (500, 600))
+
+    def test_hermes_is_its_python_running_hermes(self):
+        self.procs[600] = (500, "/opt/homebrew/bin/python3", "/opt/homebrew/bin/python3 /Users/o/.local/bin/hermes chat")
+        self.procs.pop(700)
+        self.shims()
+        self.assertEqual(crewsleep.agent_children(500, "t1"), [600])
+        self.procs[600] = (500, "/Users/o/.hermes/python/bin/python3", "python3 -I -c import sys\nfrom hermes_cli.main import main")
+        self.shims()
+        self.assertEqual(crewsleep.agent_children(500, "t1"), [600])   # Hermes' own launcher
+        self.procs[600] = (500, "/opt/homebrew/bin/python3", "python3 -m http.server 8000")
+        self.shims()
+        self.assertEqual(crewsleep.agent_children(500, "t1"), [])
+        self.procs[600] = (500, "/usr/bin/python3", "python3 notes.py hermes")   # a word, not its entry point
+        self.shims()
+        self.assertEqual(crewsleep.agent_children(500, "t1"), [])
+
+    def test_linux_proc_is_read_as_before(self):
+        """With a /proc, nothing above is asked: the real one is read, a fake one is a fake one."""
+        crewlib.PROC = Path("/proc")
+        if not crewlib.PROC.exists():
+            self.skipTest("no /proc here")
+        child = subprocess.Popen(["sleep", "30"], env={**os.environ, "HC_TERMINAL_ID": "tnoproc1"})
+        self.addCleanup(reap, child)
+        self.assertTrue(crewlib.owns_terminal(child.pid, "tnoproc1"))
+        self.assertTrue(crewsleep.names_terminal(child.pid, "tnoproc1"))
+        self.assertFalse(crewlib.owns_terminal(child.pid, "t1"))   # hc and ps would say yes for 500 only
+        self.assertFalse(crewsleep.names_terminal(child.pid, "t1"))
+        fake = Path(pals_tmp.mkdtemp(prefix="pals-proc-"))
+        make_fake_proc(fake, 500, comm="bash", children=[600], address="t1")
+        make_fake_proc(fake, 600, comm="python3", ppid=500, address="t1", cmdline=["python3", "/home/o/.local/bin/hermes"])
+        self.assertTrue(crewlib.owns_terminal(500, "t1", proc_dir=fake))
+        self.assertEqual(crewsleep.agent_children(500, "t1", proc_dir=fake), [])   # python3 stays python3 on Linux
+        self.assertFalse((self.root / "calls.log").exists(), "hc / ps / pgrep were asked with a /proc")
+
+
 # ── the commands ───────────────────────────────────────────────────────────────────────────────
 
 class SleepCli(unittest.TestCase):

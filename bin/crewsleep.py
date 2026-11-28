@@ -12,7 +12,8 @@ Waking never resumes a session it can't vouch for: the link must come from the a
 match what the topic had when it was put to sleep, be the brain being started, live in the folder
 the shell is in, and not be open in another topic. Otherwise it starts fresh and says why.
 
-Tests point CREW_PROC at a fake /proc (comm, stat, environ, task/*/children per pid)."""
+Tests point CREW_PROC at a fake /proc (comm, stat, environ, task/*/children per pid). With no /proc
+at all (macOS), whose shell a pid is comes from hc and ps instead (crewlib.hc_shell, issue #6)."""
 import contextlib
 import json
 import os
@@ -23,10 +24,15 @@ import time
 from pathlib import Path
 
 from crewlib import (DATA, QUEUE, SHELLS, RULE, CrewError, load_json, save_json, proc_comm, child_pids, owns_terminal,
-                     input_draft, trust_prompt, screen)
+                     input_draft, trust_prompt, screen, _proc_root, no_proc, hc_shell, ps_args)
 
 # The harnesses' process names. A CLI wrapped in node shows up as "node" and is never signalled.
 AGENT_COMMS = {"claude", "agy", "codex", "gemini", "opencode", "grok", "hermes"}
+# macOS only (issue #6): ps names Hermes by its Python, as `hermes` is a wrapper that execs it. Such a
+# Python is Hermes when its command line runs Hermes' entry point: a script called hermes, or hermes_cli.
+PYTHON = re.compile(r"[Pp]ython(?:3(?:\.\d+)?)?")
+HERMES_ARGS = re.compile(r"(?:^|\s)\S*/hermes(?=\s|$)|-m\s*hermes_cli\b|\bhermes_cli\.main\b")
+UP = 5                               # names_terminal with no /proc: how many parents up the shell may be
 PRIMER_HINT = "First run `pal primer` and `pal memory` to learn how the crew works and what you remember."
 SLEPT = DATA / "crew-slept"          # <terminal>.json: put to sleep by pal sleep, and the session it had
 HELPER_GRACE = 20.0                  # children started this soon after the agent are its helpers (MCP servers)
@@ -43,7 +49,7 @@ class Refused(CrewError):
 
 
 def _proc(proc_dir=None):
-    return Path(proc_dir or os.environ.get("CREW_PROC") or "/proc")
+    return _proc_root(proc_dir)
 
 
 def _stat(pid, proc_dir=None):
@@ -92,7 +98,10 @@ def _cwd(pid, proc_dir=None):
 
 
 def names_terminal(pid, address, proc_dir=None):
-    """pid's environment says it runs in that terminal (HC_TERMINAL_ID). Read for real, fake /proc too."""
+    """pid's environment says it runs in that terminal (HC_TERMINAL_ID). Read for real, fake /proc too.
+    With no /proc (macOS): pid is that terminal's shell, or that shell is a few parents up (hc_shell)."""
+    if no_proc(_proc(proc_dir)):
+        return hc_shell(pid, address, up=UP)
     try:
         env = (_proc(proc_dir) / str(pid) / "environ").read_bytes().split(b"\0")
     except OSError:
@@ -104,10 +113,18 @@ def is_local(space, address):
     return bool(address) and not (space or {}).get("machine") and "/" not in address
 
 
+def agent_comm(pid, proc_dir=None):
+    """pid's process name, or 'hermes' for a Python running Hermes on a machine with no /proc."""
+    comm = proc_comm(pid, proc_dir)
+    if PYTHON.fullmatch(comm) and no_proc(_proc(proc_dir)) and HERMES_ARGS.search(ps_args(pid)):
+        return "hermes"
+    return comm
+
+
 def agent_children(shell, address, proc_dir=None):
     """The shell's direct children that are a known agent running in that terminal."""
     return [c for c in child_pids(shell, proc_dir)
-            if proc_comm(c, proc_dir) in AGENT_COMMS and names_terminal(c, address, proc_dir)]
+            if agent_comm(c, proc_dir) in AGENT_COMMS and names_terminal(c, address, proc_dir)]
 
 
 def _descendants(pid, proc_dir=None):
@@ -266,7 +283,7 @@ def stop_agent(agent, shell, address, proc_dir=None, term_wait=TERM_WAIT, kill_w
         raise Refused(f"can't pin its agent's process ({e})")
     try:
         st = _stat(agent, proc_dir)
-        if not st or st[0] != shell or proc_comm(agent, proc_dir) not in AGENT_COMMS or not names_terminal(agent, address, proc_dir):
+        if not st or st[0] != shell or agent_comm(agent, proc_dir) not in AGENT_COMMS or not names_terminal(agent, address, proc_dir):
             raise Refused("its agent changed while checking; nothing was stopped")
         for sig, wait, how in ((signal.SIGTERM, term_wait, "term"), (signal.SIGKILL, kill_wait, "kill")):
             try:

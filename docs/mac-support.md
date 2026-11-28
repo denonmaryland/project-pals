@@ -1,7 +1,7 @@
 # macOS support: what would need to change
 
-Status: **plan only, not built.** Project Pals is Linux-only today. This lists what blocks macOS,
-based on a read of the code as of v0.2.0.
+Status: **plan only, not built** (apart from "Done so far" below). Project Pals is Linux-only today.
+This lists what blocks macOS, based on a read of the code as of v0.2.0.
 
 ## Precondition
 
@@ -17,6 +17,23 @@ based on a read of the code as of v0.2.0.
   Paths come from `Path.home()` and `HERDR_APP_HOME`. Check where Herdr keeps its home on macOS
   (`~/.config/herdr-app` or `~/Library/Application Support/...`).
 - The updater checks downloads with Python's `hashlib`, not `sha256sum`.
+
+## Done so far
+
+- **`pal wake` / `pal sleep` find a topic's shell without `/proc`** (issue #6: omer-ayhan's report,
+  and his fallback). On Linux, `owns_terminal` (`crewlib.py`) and `names_terminal` (`crewsleep.py`)
+  read `HC_TERMINAL_ID` from `/proc/<pid>/environ`. macOS has no `/proc`, and `ps eww` and sysctl
+  don't show another process's environment, so both refused every topic ("can't find its shell on
+  this machine"). With no `/proc`, a pid is the terminal's shell only when `hc get <address>` names
+  it as the terminal's `pid` **and** its parent is `herdr-core`. `names_terminal` walks up at most 5
+  parents to that shell. A failing or slow `hc` or `ps` is a no. Linux still reads `/proc`.
+- **Hermes is recognised.** `ps` names it `python3` on macOS (`hermes` is a wrapper that execs
+  Python). With no `/proc`, a Python whose command line runs Hermes' entry point (a script called
+  `hermes`, or `hermes_cli`) counts as Hermes. Any other Python doesn't.
+- **Still open for sleep:** stopping the agent pins it with a pidfd (`os.pidfd_open`), which is
+  Linux-only. On macOS `pal sleep` now gets past the shell check and then refuses with "can't pin
+  its agent's process". Waking doesn't stop anything, so it isn't affected. Not yet tried on a Mac
+  by us.
 
 ## What has to change
 
