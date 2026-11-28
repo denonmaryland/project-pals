@@ -602,6 +602,11 @@ class NoProc(unittest.TestCase):
             self.skipTest("no /proc here")
         child = subprocess.Popen(["sleep", "30"], env={**os.environ, "HC_TERMINAL_ID": "tnoproc1"})
         self.addCleanup(reap, child)
+        # Until the fork has exec'd sleep, /proc shows the parent's environment (no HC_TERMINAL_ID):
+        # under a busy full run the check below used to race that.
+        deadline = time.monotonic() + 5
+        while crewlib.proc_comm(child.pid) != "sleep" and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertTrue(crewlib.owns_terminal(child.pid, "tnoproc1"))
         self.assertTrue(crewsleep.names_terminal(child.pid, "tnoproc1"))
         self.assertFalse(crewlib.owns_terminal(child.pid, "t1"))   # hc and ps would say yes for 500 only
