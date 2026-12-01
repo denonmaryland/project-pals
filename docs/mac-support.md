@@ -30,10 +30,13 @@ This lists what blocks macOS, based on a read of the code as of v0.2.0.
 - **Hermes is recognised.** `ps` names it `python3` on macOS (`hermes` is a wrapper that execs
   Python). With no `/proc`, a Python whose command line runs Hermes' entry point (a script called
   `hermes`, or `hermes_cli`) counts as Hermes. Any other Python doesn't.
-- **Still open for sleep:** stopping the agent pins it with a pidfd (`os.pidfd_open`), which is
-  Linux-only. On macOS `pal sleep` now gets past the shell check and then refuses with "can't pin
-  its agent's process". Waking doesn't stop anything, so it isn't affected. Not yet tried on a Mac
-  by us.
+- **`pal sleep` stops the agent without a pidfd.** Linux pins the agent with `os.pidfd_open`,
+  which macOS lacks. With no `/proc`, the agent is its pid plus its start time (`ps -o lstart=`):
+  it's checked in full first (that agent, under that shell, in that terminal), then its pid and start
+  time again right before TERM and before KILL, so a reused pid isn't signalled. The moment between
+  that last check and the signal stays open; a pidfd would close it. `ps` also stands in for
+  `/proc/<pid>/stat` and `cmdline`, so "its agent still has work running" works there too.
+- Not yet tried on a real Mac by us (tests fake `hc`, `ps` and `pgrep`).
 
 ## What has to change
 

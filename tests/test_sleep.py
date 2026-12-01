@@ -482,14 +482,16 @@ class CrewdAsleep(unittest.TestCase):
 # ── no /proc (macOS, issue #6): hc and ps say whose shell a pid is ──────────────────────────────
 
 def mac_shims(root: Path, procs, terminals, hc_exit=0):
-    """Fake hc (get <address> → terminals[address]), ps (-p N -o ppid= / comm= / args=, comm as a full
-    path like macOS's) and pgrep (-P N) reading procs {pid: (ppid, comm path, args)}. Every call is
-    logged to calls.log."""
+    """Fake hc (get <address> → terminals[address]), ps (-p N, one or more -o ppid= / comm= / args= /
+    stat= / lstart=, comm as a full path like macOS's) and pgrep (-P N) reading procs {pid: (ppid,
+    comm path, args[, start])}. start: seconds since the epoch (default START), or "real" for a real
+    child of the test: its state and start then come from the real ps, and a gone one is gone. Every
+    call is logged to calls.log."""
     shims = root / "shims"
     shims.mkdir(exist_ok=True)
     (root / "procs.json").write_text(json.dumps({str(k): v for k, v in procs.items()}))
     (root / "terms.json").write_text(json.dumps(terminals))
-    head = ("#!/usr/bin/env python3\nimport json, os, sys\n"
+    head = ("#!/usr/bin/env python3\nimport json, os, subprocess, sys, time\n"
             f"procs = json.loads(open({str(root / 'procs.json')!r}).read())\n"
             f"open({str(root / 'calls.log')!r}, 'a').write(os.path.basename(sys.argv[0]) + ' ' + ' '.join(sys.argv[1:]) + '\\n')\n"
             "a = sys.argv[1:]\n")
@@ -499,19 +501,29 @@ def mac_shims(root: Path, procs, terminals, hc_exit=0):
         "if a[:1] != ['get'] or a[1] not in terms: sys.exit(1)\n"
         "print(json.dumps(terms[a[1]]))\n"))
     (shims / "ps").write_text(head + (
-        "pid, field = a[a.index('-p') + 1], a[a.index('-o') + 1].rstrip('=')\n"
+        "pid = a[a.index('-p') + 1]\n"
+        "fields = [a[i + 1].rstrip('=') for i, x in enumerate(a) if x == '-o']\n"
         "if pid not in procs: sys.exit(1)\n"
-        "ppid, comm, args = procs[pid]\n"
-        "print({'ppid': f'{ppid:>5}', 'comm': comm, 'args': args}[field])\n"))
+        "ppid, comm, args, start = (procs[pid] + [START])[:4]\n"
+        "state = 'S'\n"
+        "if start == 'real':\n"
+        "    r = subprocess.run(['/bin/ps', '-p', pid, '-o', 'stat=', '-o', 'lstart='], capture_output=True, text=True, env={**os.environ, 'LC_ALL': 'C'})\n"
+        "    if r.returncode or not r.stdout.split(): sys.exit(1)\n"
+        "    state, lstart = r.stdout.split()[0], ' '.join(r.stdout.split()[1:])\n"
+        "else:\n"
+        "    lstart = time.strftime('%a %b %d %H:%M:%S %Y', time.localtime(start))\n"
+        "print(' '.join({'ppid': f'{ppid:>5}', 'comm': comm, 'args': args, 'stat': state, 'lstart': lstart}[f] for f in fields))\n"))
     (shims / "pgrep").write_text(head + (
         "kids = [p for p, v in procs.items() if str(v[0]) == a[a.index('-P') + 1]]\n"
         "print('\\n'.join(kids)) if kids else sys.exit(1)\n"))
+    (shims / "ps").write_text((shims / "ps").read_text().replace("[START]", f"[{START}]"))
     for n in ("hc", "ps", "pgrep"):
         (shims / n).chmod(0o755)
     return shims
 
 
 CORE = "/Applications/Herdr.app/Contents/MacOS/herdr-core"
+START = 1_790_000_000   # every fake process's start, unless it says otherwise
 
 
 class NoProc(unittest.TestCase):
@@ -594,6 +606,64 @@ class NoProc(unittest.TestCase):
         self.procs[600] = (500, "/usr/bin/python3", "python3 notes.py hermes")   # a word, not its entry point
         self.shims()
         self.assertEqual(crewsleep.agent_children(500, "t1"), [])
+
+    def test_ps_stands_in_for_proc_stat(self):
+        hz = os.sysconf("SC_CLK_TCK")
+        self.assertEqual(crewsleep._stat(500), (400, "S", START * hz))
+        self.assertIsNone(crewsleep._stat(999))
+        self.assertEqual(crewsleep._cmdline(700), "sh -c make")
+
+    def test_work_the_agent_started_later_blocks_sleep(self):
+        info = {"state": "live", "pid": 500, "status": {"state": "idle"}}
+        self.procs[700] = (600, "/usr/bin/make", "make test", START + 60)
+        self.shims()
+        self.assertEqual([p for p, _ in crewsleep.own_work(600)], [700])
+        with mock.patch.object(crewsleep, "SETTLE", 0), self.assertRaises(crewsleep.Refused) as e:
+            crewsleep.check_sleep({"machine": None}, "t1", "t9", info, IDLE)
+        self.assertIn("still has work running", str(e.exception))
+        self.procs[700] = (600, "/usr/local/bin/node", "node mcp-server", START + 5)   # started with it
+        self.shims()
+        self.assertEqual(crewsleep.own_work(600), [])
+
+    def mac_agent(self, p, ppid=500, comm="/usr/local/bin/claude"):
+        self.procs[p.pid] = (ppid, comm, "claude", "real")
+        self.shims()
+
+    def test_stop_without_a_pidfd_term(self):
+        p = spawn()
+        self.addCleanup(reap, p)
+        self.mac_agent(p)
+        self.assertEqual(crewsleep.stop_agent(p.pid, 500, "t1"), "term")
+        self.assertEqual(p.wait(timeout=5), -signal.SIGTERM)
+
+    def test_stop_without_a_pidfd_kill_after_the_wait(self):
+        p = stubborn()
+        self.addCleanup(reap, p)
+        self.mac_agent(p)
+        t0 = time.time()
+        self.assertEqual(crewsleep.stop_agent(p.pid, 500, "t1", term_wait=0.6, kill_wait=2), "kill")
+        self.assertGreaterEqual(time.time() - t0, 0.55)
+        self.assertEqual(p.wait(timeout=5), -signal.SIGKILL)
+
+    def test_stop_without_a_pidfd_never_signals_another_process(self):
+        p = spawn()
+        self.addCleanup(reap, p)
+        for ppid, comm in ((999, "/usr/local/bin/claude"), (500, "/usr/bin/vim"), (501, "/usr/local/bin/claude")):
+            self.mac_agent(p, ppid, comm)
+            with self.assertRaises(crewsleep.Refused):
+                crewsleep.stop_agent(p.pid, 500, "t1", term_wait=0.2, kill_wait=0.2)
+            self.assertIsNone(p.poll())
+        self.mac_agent(p)
+        born = crewsleep._stat(p.pid)
+        with mock.patch.object(crewsleep, "_stat", side_effect=[born, (500, "S", born[2] + 100)]):
+            self.assertEqual(crewsleep.stop_agent(p.pid, 500, "t1", term_wait=0.2, kill_wait=0.2), "term")
+        self.assertIsNone(p.poll())   # its pid now names another start: not signalled
+
+    def test_stop_without_a_pidfd_already_gone(self):
+        p = spawn()
+        p.kill(); p.wait()
+        self.mac_agent(p)
+        self.assertEqual(crewsleep.stop_agent(p.pid, 500, "t1"), "term")
 
     def test_linux_proc_is_read_as_before(self):
         """With a /proc, nothing above is asked: the real one is read, a fake one is a fake one."""

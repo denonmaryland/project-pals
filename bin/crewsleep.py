@@ -20,6 +20,7 @@ import os
 import re
 import select
 import signal
+import subprocess
 import time
 from pathlib import Path
 
@@ -52,8 +53,29 @@ def _proc(proc_dir=None):
     return _proc_root(proc_dir)
 
 
+def _ps_stat(pid):
+    """No /proc (macOS): (ppid, state, start time in clock ticks) from ps, or None. The start is ps's
+    lstart (fixed for the process's life, to the second), read in the C locale so it parses."""
+    try:
+        r = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "ppid=", "-o", "stat=", "-o", "lstart="],
+                           capture_output=True, text=True, timeout=5, env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    parts = r.stdout.split()
+    if r.returncode != 0 or len(parts) < 7:
+        return None
+    hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    try:
+        start = time.mktime(time.strptime(" ".join(parts[2:7]), "%a %b %d %H:%M:%S %Y"))
+        return int(parts[0]), parts[1][:1], int(start * hz)
+    except ValueError:
+        return None
+
+
 def _stat(pid, proc_dir=None):
     """(ppid, state, start time in clock ticks) from /proc/<pid>/stat, or None when it's gone."""
+    if no_proc(_proc(proc_dir)):
+        return _ps_stat(pid)
     try:
         raw = (_proc(proc_dir) / str(pid) / "stat").read_text()
     except OSError:
@@ -80,6 +102,8 @@ def started_ms(pid, proc_dir=None):
 
 
 def _cmdline(pid, proc_dir=None):
+    if no_proc(_proc(proc_dir)):
+        return ps_args(pid)
     try:
         raw = (_proc(proc_dir) / str(pid) / "cmdline").read_bytes()
     except OSError:
@@ -275,6 +299,8 @@ def stop_agent(agent, shell, address, proc_dir=None, term_wait=TERM_WAIT, kill_w
     """TERM the agent, wait, KILL only if it's still there. The pid is pinned with a pidfd and checked
     again after pinning (still that agent, under that shell, in that terminal), so a pid reused
     meanwhile is never signalled. Returns 'term' or 'kill'; raises Refused when it can't."""
+    if no_proc(_proc(proc_dir)):
+        return _stop_unpinned(agent, shell, address, proc_dir, term_wait, kill_wait)
     try:
         fd = os.pidfd_open(agent)
     except ProcessLookupError:
@@ -299,6 +325,37 @@ def stop_agent(agent, shell, address, proc_dir=None, term_wait=TERM_WAIT, kill_w
         raise Refused("its agent is still running after TERM and KILL")
     finally:
         os.close(fd)
+
+
+def _stop_unpinned(agent, shell, address, proc_dir, term_wait, kill_wait):
+    """No /proc (macOS, which has no pidfd either). The agent is pid + start time (ps lstart): checked
+    in full first (that agent, under that shell, in that terminal), then its pid and start time again
+    right before each signal, so a pid reused meanwhile isn't signalled. Only the moment between
+    that check and the signal is open, which a pidfd would close (issue #6)."""
+    first = _stat(agent, proc_dir)
+    if not first or first[1] in ("Z", "X"):
+        return "term"   # already gone
+    born = first[2]
+    if first[0] != shell or agent_comm(agent, proc_dir) not in AGENT_COMMS or not names_terminal(agent, address, proc_dir):
+        raise Refused("its agent changed while checking; nothing was stopped")
+
+    def gone():
+        st = _stat(agent, proc_dir)
+        return not st or st[1] in ("Z", "X") or st[2] != born
+
+    for sig, wait, how in ((signal.SIGTERM, term_wait, "term"), (signal.SIGKILL, kill_wait, "kill")):
+        if gone():
+            return how
+        try:
+            os.kill(agent, sig)
+        except ProcessLookupError:
+            return how
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if gone():
+                return how
+            time.sleep(0.1)
+    raise Refused("its agent is still running after TERM and KILL")
 
 
 # ── slept markers ──────────────────────────────────────────────────────────────────────────────
